@@ -99,6 +99,15 @@ class PostgresConnection(ConnectionBackend):
         self._connection = await self._database._pool.release(self._connection)
         self._connection = None
 
+    async def force_close(self) -> None:
+        assert self._connection is not None, "Connection is not acquired"
+        assert self._database._pool is not None, "DatabaseBackend is not running"
+        # Terminate the connection and expel it from the pool, so a
+        # disconnected or aborted connection is never seen by another request.
+        connection = self._connection
+        self._connection = None
+        await self._database._pool.release(connection, close=True)
+
     async def fetch_all(self, query: ClauseElement) -> typing.List[RecordInterface]:
         assert self._connection is not None, "Connection is not acquired"
         query_str, args, result_columns = self._compile(query)

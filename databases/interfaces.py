@@ -22,6 +22,18 @@ class ConnectionBackend:
     async def release(self) -> None:
         raise NotImplementedError()  # pragma: no cover
 
+    async def force_close(self) -> None:
+        """
+        Discard the physical connection rather than returning it to the pool.
+
+        Called when the connection is known to be disconnected or otherwise
+        poisoned, so it is expelled from the pool and can never be handed to
+        another acquire.  The ownership layer calls this at most once per
+        ticket.  Backends without a dedicated eviction path fall back to the
+        regular ``release()``.
+        """
+        await self.release()
+
     async def fetch_all(self, query: ClauseElement) -> typing.List["Record"]:
         raise NotImplementedError()  # pragma: no cover
 

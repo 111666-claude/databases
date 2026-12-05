@@ -13,6 +13,7 @@ from sqlalchemy.sql import ClauseElement
 
 from databases.importer import import_from_string
 from databases.interfaces import DatabaseBackend, Record, TransactionBackend
+from databases.pool import OwnershipPool, OwnershipTicket, TicketState
 
 try:  # pragma: no cover
     import click
@@ -58,6 +59,8 @@ class Database:
         url: typing.Union[str, "DatabaseURL"],
         *,
         force_rollback: bool = False,
+        pool_size: typing.Optional[int] = None,
+        acquire_timeout: typing.Optional[float] = None,
         **options: typing.Any,
     ):
         self.url = DatabaseURL(url)
@@ -66,6 +69,14 @@ class Database:
         self._connection_map = weakref.WeakKeyDictionary()
 
         self._force_rollback = force_rollback
+
+        # Ownership-ticket coordinator for every physical acquire.  Core-level
+        # limits are explicit keyword arguments (or matching URL query keys)
+        # and are never forwarded to the driver backend constructor.
+        self._ownership = OwnershipPool(
+            max_connections=self._core_pool_size(pool_size),
+            acquire_timeout=self._core_acquire_timeout(acquire_timeout),
+        )
 
         backend_str = self._get_backend()
         backend_cls = import_from_string(backend_str)
@@ -76,6 +87,87 @@ class Database:
         # connection, within a transaction that always rolls back.
         self._global_connection: typing.Optional[Connection] = None
         self._global_transaction: typing.Optional[Transaction] = None
+
+    @staticmethod
+    def _coerce_optional_int(value: typing.Any) -> typing.Optional[int]:
+        if value is None:
+            return None
+        return int(value)
+
+    @staticmethod
+    def _coerce_optional_float(value: typing.Any) -> typing.Optional[float]:
+        if value is None:
+            return None
+        return float(value)
+
+    def _core_pool_size(self, explicit: typing.Optional[int]) -> typing.Optional[int]:
+        if explicit is not None:
+            return self._coerce_optional_int(explicit)
+        # URL query keys are read-only configuration hints; DatabaseURL and
+        # backend URL behaviour are unchanged.
+        for key in ("pool_size", "max_connections"):
+            raw = self.url.options.get(key)
+            if raw is not None:
+                try:
+                    return self._coerce_optional_int(raw)
+                except (TypeError, ValueError):
+                    logger.debug("Ignoring invalid pool_size %r in database URL", raw)
+        return None
+
+    def _core_acquire_timeout(
+        self, explicit: typing.Optional[float]
+    ) -> typing.Optional[float]:
+        if explicit is not None:
+            return self._coerce_optional_float(explicit)
+        for key in ("acquire_timeout", "acquire_timeout_seconds"):
+            raw = self.url.options.get(key)
+            if raw is not None:
+                try:
+                    return self._coerce_optional_float(raw)
+                except (TypeError, ValueError):
+                    logger.debug(
+                        "Ignoring invalid acquire_timeout %r in database URL", raw
+                    )
+        return None
+
+    @property
+    def ownership(self) -> OwnershipPool:
+        """The ownership-ticket coordinator for this Database."""
+
+        return self._ownership
+
+    @property
+    def pool(self) -> OwnershipPool:
+        """Alias for :attr:`ownership` (the ticketed acquisition pool)."""
+
+        return self._ownership
+
+    @property
+    def ticket_pool(self) -> OwnershipPool:
+        return self._ownership
+
+    @property
+    def acquire_timeout(self) -> typing.Optional[float]:
+        return self._ownership.acquire_timeout
+
+    @acquire_timeout.setter
+    def acquire_timeout(self, value: typing.Optional[float]) -> None:
+        self._ownership.acquire_timeout = (
+            self._coerce_optional_float(value) if value is not None else None
+        )
+
+    @property
+    def pool_size(self) -> typing.Optional[int]:
+        return self._ownership.max_connections
+
+    @pool_size.setter
+    def pool_size(self, value: typing.Optional[int]) -> None:
+        self._ownership.max_connections = (
+            self._coerce_optional_int(value) if value is not None else None
+        )
+        # The limiter is created lazily on the first acquire; drop any stale
+        # primitive so the new bound takes effect.
+        self._ownership._semaphore = None
 
     @property
     def _current_task(self) -> asyncio.Task:
@@ -251,6 +343,17 @@ class Connection:
         self._connection = self._backend.connection()
         self._connection_counter = 0
 
+        # Ownership ticket for the current physical checkout (counter 0->1).
+        # Each acquire mints a fresh ticket; the ticket is the single record
+        # of backend/event-loop ownership and terminal state.
+        self._ticket: typing.Optional[OwnershipTicket] = None
+        # Set when a query or release indicates the physical connection is
+        # disconnected; the checkout is then evicted instead of recycled.
+        self._broken = False
+        # Once a connection has been discarded through force_close() this
+        # wrapper must not acquire any driver connection again.
+        self._quarantined = False
+
         self._transaction_lock = asyncio.Lock()
         self._transaction_stack: typing.List[Transaction] = []
 
@@ -258,13 +361,28 @@ class Connection:
 
     async def __aenter__(self) -> "Connection":
         async with self._connection_lock:
+            if self._quarantined:
+                raise RuntimeError(
+                    "Cannot reuse a Connection whose physical connection was "
+                    "discarded after a disconnect"
+                )
             self._connection_counter += 1
             try:
                 if self._connection_counter == 1:
-                    await self._connection.acquire()
-            except BaseException as e:
+                    # The ownership pool takes the concurrency permit, mints
+                    # the ticket (recording backend + event loop) and performs
+                    # the driver acquire with cancellation-safe settlement.
+                    self._ticket = await self._database._ownership.acquire(
+                        self._connection,
+                        owner_backend=self._backend,
+                        timeout=self._database.acquire_timeout,
+                    )
+            except BaseException as exc:
                 self._connection_counter -= 1
-                raise e
+                ticket = getattr(exc, "ownership_ticket", None)
+                if isinstance(ticket, OwnershipTicket):
+                    self._ticket = ticket
+                raise
         return self
 
     async def __aexit__(
@@ -274,11 +392,142 @@ class Connection:
         traceback: typing.Optional[TracebackType] = None,
     ) -> None:
         async with self._connection_lock:
-            assert self._connection is not None
-            self._connection_counter -= 1
-            if self._connection_counter == 0:
-                await self._connection.release()
+            if self._connection_counter > 0:
+                self._connection_counter -= 1
+
+            if self._connection_counter != 0:
+                return None
+
+            ticket = self._ticket
+            self._ticket = None
+            try:
+                # Idempotent ticket settlement: a ticket already evicted via
+                # force_close() is a no-op, so a disconnected connection is
+                # never released a second time.
+                await self._database._ownership.release(
+                    ticket,
+                    self._connection,
+                    owner_backend=self._backend,
+                    broken=self._broken or self._quarantined,
+                )
+            except BaseException:
+                # When the with-block already failed (e.g. the query raised a
+                # driver error), cleanup errors must not replace that original
+                # exception -- the public error stays stable.  When __aexit__
+                # is driven directly by Transaction settlement there is no
+                # active exception and the settlement error propagates as
+                # before.
+                if exc_type is None:
+                    raise
+                logger.exception("Error while returning connection to pool")
+            finally:
+                self._broken = False
                 self._database._connection = None
+            return None
+
+    async def force_close(self) -> None:
+        """
+        Discard the underlying physical connection instead of returning it to
+        the pool.
+
+        Used when the connection is known to be disconnected or carrying an
+        aborted state.  Settlement runs through the ownership ticket exactly
+        once; a later ``__aexit__`` is a harmless no-op.
+        """
+
+        async with self._connection_lock:
+            if self._quarantined:
+                return None
+            self._quarantined = True
+            self._broken = True
+            ticket = self._ticket
+            self._ticket = None
+            if ticket is not None and not ticket.settled:
+                with contextlib.suppress(BaseException):
+                    await self._database._ownership.release(
+                        ticket,
+                        self._connection,
+                        owner_backend=self._backend,
+                        broken=True,
+                    )
+            self._connection_counter = 0
+            self._database._connection = None
+            return None
+
+    def mark_broken(self, error: typing.Optional[BaseException] = None) -> None:
+        """Mark the checked-out connection as disconnected/unusable."""
+
+        self._broken = True
+        if self._ticket is not None:
+            self._ticket.mark_broken(error)
+
+    @staticmethod
+    def _is_disconnect_error(exc: BaseException) -> bool:
+        """
+        Conservative classification of driver errors that mean the physical
+        connection (rather than the statement) is unusable.
+
+        Only connection-level failures are matched; ordinary SQL errors (even
+        sqlite ``OperationalError`` such as "no such table") are not flagged.
+        """
+
+        if isinstance(exc, (ConnectionError,)):
+            return True
+        if isinstance(exc, (asyncio.CancelledError, GeneratorExit, KeyboardInterrupt)):
+            return False
+
+        type_name = type(exc).__name__
+        disconnect_types = (
+            "ConnectionDoesNotExistError",
+            "ConnectionFailureError",
+            "ConnectionClosedError",
+            "ConnectionResetError",
+            "InterfaceError",
+            "OperationalError",
+        )
+        if type_name in disconnect_types:
+            # sqlite's OperationalError covers statement-level mistakes too;
+            # only trust the type for non-sqlite driver families.
+            module = type(exc).__module__ or ""
+            if not module.startswith("sqlite3"):
+                return True
+
+        message = str(exc).lower()
+        markers = (
+            "connection is closed",
+            "connection already closed",
+            "connection closed",
+            "server closed the connection",
+            "server closed connection",
+            "connection reset",
+            "connection reset by peer",
+            "broken pipe",
+            "lost connection",
+            "connection refused",
+            "could not connect",
+            "failed to connect",
+            "cannot connect",
+            "bad connection",
+            "terminating connection",
+            "eof",
+            "network error",
+            "connection does not exist",
+            "connection was closed",
+        )
+        return any(marker in message for marker in markers)
+
+    def _note_query_error(self, exc: BaseException) -> None:
+        if self._ticket is not None and self._is_disconnect_error(exc):
+            self.mark_broken(exc)
+
+    async def _run_backend_query(
+        self, factory: typing.Callable[[], typing.Awaitable[typing.Any]]
+    ) -> typing.Any:
+        try:
+            return await factory()
+        except BaseException as exc:
+            self._note_query_error(exc)
+            raise
 
     async def fetch_all(
         self,
@@ -287,7 +536,9 @@ class Connection:
     ) -> typing.List[Record]:
         built_query = self._build_query(query, values)
         async with self._query_lock:
-            return await self._connection.fetch_all(built_query)
+            return await self._run_backend_query(
+                lambda: self._connection.fetch_all(built_query)
+            )
 
     async def fetch_one(
         self,
@@ -296,7 +547,9 @@ class Connection:
     ) -> typing.Optional[Record]:
         built_query = self._build_query(query, values)
         async with self._query_lock:
-            return await self._connection.fetch_one(built_query)
+            return await self._run_backend_query(
+                lambda: self._connection.fetch_one(built_query)
+            )
 
     async def fetch_val(
         self,
@@ -306,7 +559,9 @@ class Connection:
     ) -> typing.Any:
         built_query = self._build_query(query, values)
         async with self._query_lock:
-            return await self._connection.fetch_val(built_query, column)
+            return await self._run_backend_query(
+                lambda: self._connection.fetch_val(built_query, column)
+            )
 
     async def execute(
         self,
@@ -315,14 +570,18 @@ class Connection:
     ) -> typing.Any:
         built_query = self._build_query(query, values)
         async with self._query_lock:
-            return await self._connection.execute(built_query)
+            return await self._run_backend_query(
+                lambda: self._connection.execute(built_query)
+            )
 
     async def execute_many(
         self, query: typing.Union[ClauseElement, str], values: list
     ) -> None:
         queries = [self._build_query(query, values_set) for values_set in values]
         async with self._query_lock:
-            await self._connection.execute_many(queries)
+            await self._run_backend_query(
+                lambda: self._connection.execute_many(queries)
+            )
 
     async def iterate(
         self,
@@ -332,8 +591,12 @@ class Connection:
         built_query = self._build_query(query, values)
         async with self.transaction():
             async with self._query_lock:
-                async for record in self._connection.iterate(built_query):
-                    yield record
+                try:
+                    async for record in self._connection.iterate(built_query):
+                        yield record
+                except BaseException as exc:
+                    self._note_query_error(exc)
+                    raise
 
     def transaction(
         self, *, force_rollback: bool = False, **kwargs: typing.Any
@@ -446,14 +709,32 @@ class Transaction:
         return wrapper  # type: ignore
 
     async def start(self) -> "Transaction":
-        self._transaction = self._connection._connection.transaction()
+        # Re-entry with a live per-context backend entry is a no-op.
+        if self._transaction is not None:
+            return self
+
+        backend_transaction = self._connection._connection.transaction()
+        # Register the backend entry before any await so cancellation always
+        # observes a well-defined tracking state.
+        self._transaction = backend_transaction
 
         async with self._connection._transaction_lock:
             is_root = not self._connection._transaction_stack
-            await self._connection.__aenter__()
-            await self._transaction.start(
-                is_root=is_root, extra_options=self._extra_options
-            )
+            try:
+                await self._connection.__aenter__()
+                await backend_transaction.start(
+                    is_root=is_root, extra_options=self._extra_options
+                )
+            except BaseException:
+                # The backend transaction never became active.  Undo any
+                # partial checkout (including cancellation) so the ownership
+                # ticket / concurrency permit cannot leak.  If __aenter__
+                # itself failed it already restored the counter.
+                self._transaction = None
+                if self._connection._connection_counter > 0:
+                    with contextlib.suppress(BaseException):
+                        await self._connection.__aexit__()
+                raise
             self._connection._transaction_stack.append(self)
         return self
 
