@@ -108,6 +108,15 @@ class AsyncMyConnection(ConnectionBackend):
         await self._database._pool.release(self._connection)
         self._connection = None
 
+    async def force_close(self) -> None:
+        assert self._connection is not None, "Connection is not acquired"
+        assert self._database._pool is not None, "DatabaseBackend is not running"
+        connection = self._connection
+        self._connection = None
+        # Drop the connection from the pool instead of handing it out again.
+        self._database._pool.release(connection)
+        await connection.ensure_closed()
+
     async def fetch_all(self, query: ClauseElement) -> typing.List[RecordInterface]:
         assert self._connection is not None, "Connection is not acquired"
         query_str, args, result_columns, context = self._compile(query)

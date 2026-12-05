@@ -40,6 +40,14 @@ _ACTIVE_TRANSACTIONS: ContextVar[
     typing.Optional["weakref.WeakKeyDictionary['Transaction', 'TransactionBackend']"]
 ] = ContextVar("databases:active_transactions", default=None)
 
+# Per-context lifecycle state, kept in a separate map so the public shape of
+# `_ACTIVE_TRANSACTIONS` (Transaction -> backend transaction) is unchanged. A
+# single `Transaction` can be shared by concurrent tasks, hence the per-context
+# (rather than per-instance) storage.
+_TRANSACTION_STATES: ContextVar[
+    typing.Optional["weakref.WeakKeyDictionary['Transaction', str]"]
+] = ContextVar("databases:transaction_states", default=None)
+
 
 class Database:
     SUPPORTED_BACKENDS = {
@@ -250,6 +258,10 @@ class Connection:
         self._connection_lock = asyncio.Lock()
         self._connection = self._backend.connection()
         self._connection_counter = 0
+        # Once a transaction cannot be settled cleanly the physical connection
+        # is force-closed; this Connection wrapper is then poisoned and must
+        # not acquire, release or reuse any connection again.
+        self._force_closed = False
 
         self._transaction_lock = asyncio.Lock()
         self._transaction_stack: typing.List[Transaction] = []
@@ -258,6 +270,10 @@ class Connection:
 
     async def __aenter__(self) -> "Connection":
         async with self._connection_lock:
+            if self._force_closed:
+                raise RuntimeError(
+                    "Cannot reuse a connection whose transaction was aborted"
+                )
             self._connection_counter += 1
             try:
                 if self._connection_counter == 1:
@@ -274,11 +290,31 @@ class Connection:
         traceback: typing.Optional[TracebackType] = None,
     ) -> None:
         async with self._connection_lock:
+            # The physical connection was already discarded by force_close();
+            # there is nothing left to release and the counter stays at zero.
+            if self._force_closed:
+                return None
             assert self._connection is not None
             self._connection_counter -= 1
             if self._connection_counter == 0:
                 await self._connection.release()
                 self._database._connection = None
+
+    async def force_close(self) -> None:
+        """
+        Discard the underlying physical connection instead of returning it
+        to the pool. Used when a transaction cannot be settled cleanly, so a
+        connection carrying unfinished writes or an aborted transaction can
+        never be handed out to another request.
+        """
+        async with self._connection_lock:
+            if self._force_closed:
+                return None
+            self._force_closed = True
+            self._connection_counter = 0
+            with contextlib.suppress(Exception):
+                await self._connection.force_close()
+            self._database._connection = None
 
     async def fetch_all(
         self,
@@ -365,6 +401,16 @@ _CallableType = typing.TypeVar("_CallableType", bound=typing.Callable)
 
 
 class Transaction:
+    # Lifecycle states. A transaction settles exactly once per context:
+    # every transition into ``COMMITTED`` / ``ROLLED_BACK`` is terminal, and
+    # ``FAILED`` means the physical connection had to be quarantined instead
+    # of released.
+    UNSTARTED = "unstarted"
+    STARTED = "started"
+    COMMITTED = "committed"
+    ROLLED_BACK = "rolled_back"
+    FAILED = "failed"
+
     def __init__(
         self,
         connection_callable: typing.Callable[[], Connection],
@@ -381,11 +427,27 @@ class Transaction:
         return self._connection_callable()
 
     @property
+    def _state(self) -> str:
+        states = _TRANSACTION_STATES.get()
+        if states is None:
+            return self.UNSTARTED
+        return states.get(self, self.UNSTARTED)
+
+    @_state.setter
+    def _state(self, state: str) -> None:
+        states = _TRANSACTION_STATES.get()
+        if states is None:
+            states = weakref.WeakKeyDictionary()
+            _TRANSACTION_STATES.set(states)
+        # Mutate the shared mapping in place: this stays visible even when
+        # reached from a shielded task running in a copied context.
+        states[self] = state
+
+    @property
     def _transaction(self) -> typing.Optional["TransactionBackend"]:
         transactions = _ACTIVE_TRANSACTIONS.get()
         if transactions is None:
             return None
-
         return transactions.get(self, None)
 
     @_transaction.setter
@@ -396,6 +458,7 @@ class Transaction:
         if transactions is None:
             transactions = weakref.WeakKeyDictionary()
         else:
+            # Copy on write so sibling tasks / contexts keep isolated views.
             transactions = transactions.copy()
 
         if transaction is None:
@@ -404,7 +467,7 @@ class Transaction:
             transactions[self] = transaction
 
         _ACTIVE_TRANSACTIONS.set(transactions)
-        return transactions.get(self, None)
+        return transaction
 
     async def __aenter__(self) -> "Transaction":
         """
@@ -422,6 +485,13 @@ class Transaction:
         """
         Called when exiting `async with database.transaction()`
         """
+        # If this context's entry is already gone it was settled explicitly
+        # (e.g. an `await transaction.commit()` before the context exit), so
+        # the exit is a no-op. Checking the per-context backend -- rather than
+        # the shared `_state` -- keeps concurrent tasks reusing one
+        # Transaction (the decorator form) independent.
+        if self._transaction is None:
+            return None
         if exc_type is not None or self._force_rollback:
             await self.rollback()
         else:
@@ -446,34 +516,184 @@ class Transaction:
         return wrapper  # type: ignore
 
     async def start(self) -> "Transaction":
-        self._transaction = self._connection._connection.transaction()
+        # Re-entry in a context that already holds a backend entry is a
+        # harmless no-op. A different concurrent task reusing this same
+        # Transaction object has no entry in its own context and therefore
+        # starts its own backend transaction.
+        if self._transaction is not None:
+            return self
+
+        backend_transaction = self._connection._connection.transaction()
+        # Register the per-context backend entry and lifecycle state before
+        # any await, so cancellation always observes a well-defined entry.
+        self._transaction = backend_transaction
+        self._state = self.STARTED
 
         async with self._connection._transaction_lock:
             is_root = not self._connection._transaction_stack
-            await self._connection.__aenter__()
-            await self._transaction.start(
-                is_root=is_root, extra_options=self._extra_options
-            )
+            try:
+                await self._connection.__aenter__()
+                await backend_transaction.start(
+                    is_root=is_root, extra_options=self._extra_options
+                )
+            except BaseException:
+                # The backend transaction never became active; undo any
+                # partial acquisition before propagating (including
+                # cancellation) so the connection cannot leak.
+                await self._abort_start()
+                raise
             self._connection._transaction_stack.append(self)
         return self
 
+    async def _abort_start(self) -> None:
+        """Clean up a transaction whose `start()` did not complete."""
+        # Drop the per-context tracking so the contextvar stops referencing
+        # this entry, and mark it failed so it cannot be settled again.
+        self._state = self.FAILED
+        self._transaction = None
+        if self._connection._connection_counter > 0:
+            try:
+                await self._connection.__aexit__()
+            except BaseException:
+                # Releasing the connection itself failed: do not let the
+                # quarantine error mask the original exception.
+                with contextlib.suppress(Exception):
+                    await self._connection.force_close()
+
     async def commit(self) -> None:
-        async with self._connection._transaction_lock:
-            assert self._connection._transaction_stack[-1] is self
-            self._connection._transaction_stack.pop()
-            assert self._transaction is not None
-            await self._transaction.commit()
-            await self._connection.__aexit__()
-            self._transaction = None
+        # Idempotence is keyed on this context's backend entry: once it is
+        # gone the transaction has been settled here.
+        if self._transaction is None:
+            return None
+        await self._settle(self.COMMITTED)
 
     async def rollback(self) -> None:
-        async with self._connection._transaction_lock:
-            assert self._connection._transaction_stack[-1] is self
-            self._connection._transaction_stack.pop()
-            assert self._transaction is not None
-            await self._transaction.rollback()
-            await self._connection.__aexit__()
-            self._transaction = None
+        if self._transaction is None:
+            return None
+        await self._settle(self.ROLLED_BACK)
+
+    async def _settle(self, target_state: str) -> None:
+        # Resolve this context's backend transaction and both mutable maps up
+        # front, in the caller's context. They are held by reference, so
+        # mutating them below stays visible to the caller even though the
+        # driver call runs inside a shield (which executes in a copied
+        # context). Only the driver / pool calls are shielded.
+        backend_transaction = self._transaction
+        states = _TRANSACTION_STATES.get()
+        active = _ACTIVE_TRANSACTIONS.get()
+        connection = self._connection
+        assert backend_transaction is not None
+
+        async with connection._transaction_lock:
+            # Pop this entry (and any nested ones) off the stack first.
+            await self._unwind_from_stack()
+
+            if connection._force_closed:
+                # The physical connection was already discarded while a
+                # nested transaction was failing; there is no driver object
+                # left to talk to.
+                self._mark_failed()
+                return None
+
+            if target_state == self.COMMITTED:
+                driver_coro = backend_transaction.commit()
+            else:
+                driver_coro = backend_transaction.rollback()
+
+            # Run the driver operation as a named task. If the outer task is
+            # cancelled while it runs, the task itself is left untouched; we
+            # await it to completion (still protected) before finishing the
+            # bookkeeping and re-raising.
+            driver_task = asyncio.ensure_future(driver_coro)
+            try:
+                await asyncio.shield(driver_task)
+            except asyncio.CancelledError:
+                with contextlib.suppress(BaseException):
+                    await driver_task
+                self._finish_settlement(
+                    states, active, backend_transaction, target_state
+                )
+                await self._release_connection()
+                raise
+            except BaseException:
+                driver_task.cancel()
+                await self._quarantine()
+                raise
+
+            self._finish_settlement(states, active, backend_transaction, target_state)
+            await self._release_connection()
+
+    def _finish_settlement(
+        self,
+        states: typing.Optional["weakref.WeakKeyDictionary['Transaction', str]"],
+        active: typing.Optional[
+            "weakref.WeakKeyDictionary['Transaction', TransactionBackend]"
+        ],
+        backend_transaction: "TransactionBackend",
+        target_state: str,
+    ) -> None:
+        # Mutate the shared mappings in place. Copy-on-write rebinding would
+        # be invisible to the caller when this runs in a shield's copied
+        # context; in-place mutation of the same mapping objects propagates.
+        if states is not None:
+            states[self] = target_state
+        if active is not None and active.get(self) is backend_transaction:
+            active.pop(self, None)
+
+    async def _unwind_from_stack(self) -> None:
+        """Pop this transaction off the connection's stack.
+
+        Transactions nested above it are rolled back at the backend level
+        first, so no open savepoint is left behind. Only the shared stack and
+        driver objects are touched here: a nested entry may belong to another
+        task/context (the reusable decorator pattern), so its own per-context
+        record must not be mutated from here.
+        """
+        stack = self._connection._transaction_stack
+        if self not in stack:
+            return
+
+        index = stack.index(self)
+        nested = stack[index + 1 :]
+        del stack[index:]
+
+        for current in reversed(nested):
+            backend_transaction = current._transaction
+            if backend_transaction is None:
+                continue
+            try:
+                await asyncio.shield(backend_transaction.rollback())
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await self._connection.force_close()
+                raise
+
+    async def _release_connection(self) -> None:
+        """Return the connection to the pool once a transaction settles."""
+        try:
+            # Shield the hand-back: a cancellation must not stop the
+            # connection reaching the pool again.
+            await asyncio.shield(self._connection.__aexit__())
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await self._connection.force_close()
+
+    def _mark_failed(self) -> None:
+        """Settle this entry without a usable driver connection."""
+        states = _TRANSACTION_STATES.get()
+        if states is not None:
+            states[self] = self.FAILED
+        active = _ACTIVE_TRANSACTIONS.get()
+        if active is not None:
+            active.pop(self, None)
+
+    async def _quarantine(self) -> None:
+        """Mark the transaction failed and keep the poisoned connection out
+        of the pool, so later requests cannot observe its unfinished writes.
+        """
+        self._mark_failed()
+        with contextlib.suppress(Exception):
+            await self._connection.force_close()
 
 
 class _EmptyNetloc(str):

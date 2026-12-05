@@ -118,6 +118,16 @@ class AiopgConnection(ConnectionBackend):
         await self._database._pool.release(self._connection)
         self._connection = None
 
+    async def force_close(self) -> None:
+        assert self._connection is not None, "Connection is not acquired"
+        assert self._database._pool is not None, "DatabaseBackend is not running"
+        connection = self._connection
+        self._connection = None
+        # Close instead of returning to the pool, so the aborted transaction
+        # is undone and the connection never reaches another request.
+        self._database._pool.release(connection)
+        connection.close()
+
     async def fetch_all(self, query: ClauseElement) -> typing.List[RecordInterface]:
         assert self._connection is not None, "Connection is not acquired"
         query_str, args, result_columns, context = self._compile(query)

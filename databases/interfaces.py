@@ -22,6 +22,17 @@ class ConnectionBackend:
     async def release(self) -> None:
         raise NotImplementedError()  # pragma: no cover
 
+    async def force_close(self) -> None:
+        """
+        Discard the physical connection rather than returning it to the pool.
+
+        Called when a transaction could not be committed or rolled back
+        cleanly, so the possibly-poisoned connection is never reused by
+        another request. Backends without a dedicated close path may fall
+        back to the regular ``release()``.
+        """
+        await self.release()
+
     async def fetch_all(self, query: ClauseElement) -> typing.List["Record"]:
         raise NotImplementedError()  # pragma: no cover
 

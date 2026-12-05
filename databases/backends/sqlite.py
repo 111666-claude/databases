@@ -89,6 +89,14 @@ class SQLiteConnection(ConnectionBackend):
         await self._pool.release(self._connection)
         self._connection = None
 
+    async def force_close(self) -> None:
+        assert self._connection is not None, "Connection is not acquired"
+        # Close the underlying sqlite connection outright so any unfinished
+        # transaction is undone and it can never be reused from the pool.
+        connection = self._connection
+        self._connection = None
+        await connection.close()
+
     async def fetch_all(self, query: ClauseElement) -> typing.List[Record]:
         assert self._connection is not None, "Connection is not acquired"
         query_str, args, result_columns, context = self._compile(query)
