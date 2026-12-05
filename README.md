@@ -49,6 +49,41 @@ $ pip install databases[aiosqlite]
 
 Note that if you are using any synchronous SQLAlchemy functions such as `engine.create_all()` or [alembic][alembic] migrations then you still have to install a synchronous DB driver: [psycopg2][psycopg2] for PostgreSQL and [pymysql][pymysql] for MySQL.
 
+## Backend URLs and name migration
+
+URL schemes name the backend and its driver. The canonical form is `dialect+driver`:
+
+| URL scheme | Backend class | Driver module |
+| --- | --- | --- |
+| `postgresql+asyncpg://` | `PostgresBackend` | `asyncpg` |
+| `postgresql+aiopg://` | `AiopgBackend` | `aiopg` |
+| `mysql+aiomysql://` | `MySQLBackend` | `aiomysql` |
+| `mysql+asyncmy://` | `AsyncMyBackend` | `asyncmy` |
+| `sqlite+aiosqlite://` | `SQLiteBackend` | `aiosqlite` |
+
+For compatibility with earlier releases the bare schemes keep working and resolve to the same backends they always did: `postgresql://` and the historical `postgres://` alias both select `PostgresBackend` (asyncpg), `mysql://` selects `MySQLBackend` (aiomysql), and `sqlite://` selects `SQLiteBackend` (aiosqlite).
+
+Resolution runs as one transaction: the URL is normalized, the driver module is probed, and the backend class is imported and validated before the `Database` is constructed. A scheme that names a driver with no registered backend (for example `postgresql+psycopg://`) or a driver package that is not installed raises `UnknownBackendError` or `DriverUnavailableError`, and the error message carries the driver name. The resolver never redirects to a different driver behind the URL.
+
+Pass `backend=` to choose the backend explicitly. It overrides the scheme-derived alias and accepts a registry name, a `module:Attribute` import string, or a `DatabaseBackend` subclass:
+
+```python
+database = Database("postgres://localhost/app", backend="postgresql+aiopg")
+```
+
+Old and new clients coexist during the migration window. A client generation can be announced with `backend_version` (a keyword argument or a `?backend_version=` query parameter): `1`, `v1` or `legacy` is the legacy naming generation, and `2`, `v2` or `new` is the canonical one. The marker is recorded on the resolved plan; both generations' scheme names are always accepted. An unrecognized generation (such as `backend_version=99`) triggers explicit degradation: resolution continues on the known legacy path, `database.degraded` is `True`, the reason is available as `database.resolution.degradation_reason`, and a warning is logged. Migration control parameters are stripped from the URL handed to the backend.
+
+The process-wide `backend_migration` coordinator validates the whole catalog and switches the active default generation only after validation succeeds. `rollback()` restores the previous generation in-process, so the default path can be reverted without a restart and legacy URLs keep resolving:
+
+```python
+from databases import backend_migration
+
+report = backend_migration.commit(2)  # raises BackendMigrationError if validation fails
+backend_migration.rollback()
+```
+
+The full behavior is covered by `tests/test_backend_registry.py`.
+
 ---
 
 ## Quickstart

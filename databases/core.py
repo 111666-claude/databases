@@ -11,7 +11,7 @@ from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit
 from sqlalchemy import text
 from sqlalchemy.sql import ClauseElement
 
-from databases.importer import import_from_string
+from databases.backends.registry import backend_migration, resolve_database_backend
 from databases.interfaces import DatabaseBackend, Record, TransactionBackend
 
 try:  # pragma: no cover
@@ -42,14 +42,11 @@ _ACTIVE_TRANSACTIONS: ContextVar[
 
 
 class Database:
-    SUPPORTED_BACKENDS = {
-        "postgresql": "databases.backends.postgres:PostgresBackend",
-        "postgresql+aiopg": "databases.backends.aiopg:AiopgBackend",
-        "postgres": "databases.backends.postgres:PostgresBackend",
-        "mysql": "databases.backends.mysql:MySQLBackend",
-        "mysql+asyncmy": "databases.backends.asyncmy:AsyncMyBackend",
-        "sqlite": "databases.backends.sqlite:SQLiteBackend",
-    }
+    # Legacy scheme -> backend import string table.  The catalog in
+    # databases.backends.registry is the single source of truth and adds
+    # the canonical ``dialect+driver`` names while keeping every 0.9.0
+    # key and value identical.
+    SUPPORTED_BACKENDS = backend_migration.supported_backend_map()
 
     _connection_map: "weakref.WeakKeyDictionary[asyncio.Task, 'Connection']"
 
@@ -58,6 +55,8 @@ class Database:
         url: typing.Union[str, "DatabaseURL"],
         *,
         force_rollback: bool = False,
+        backend: typing.Any = None,
+        backend_version: typing.Optional[typing.Union[int, str]] = None,
         **options: typing.Any,
     ):
         self.url = DatabaseURL(url)
@@ -67,15 +66,41 @@ class Database:
 
         self._force_rollback = force_rollback
 
-        backend_str = self._get_backend()
-        backend_cls = import_from_string(backend_str)
+        # URL normalization, driver probing and backend class loading run
+        # as one resolution transaction.  An explicit `backend` selector
+        # overrides the scheme/alias; a missing driver raises with the
+        # driver name instead of switching drivers.  The backend instance
+        # is built from the committed plan and only published on self
+        # once construction succeeds.
+        resolution = resolve_database_backend(
+            self.url,
+            backend=backend,
+            backend_version=backend_version,
+            registry=backend_migration,
+        )
+        backend_cls: typing.Any = resolution.backend_cls
         assert issubclass(backend_cls, DatabaseBackend)
-        self._backend = backend_cls(self.url, **self.options)
+        backend_instance = backend_cls(resolution.url, **self.options)
+        self.resolution = resolution
+        self._backend = backend_instance
 
         # When `force_rollback=True` is used, we use a single global
         # connection, within a transaction that always rolls back.
         self._global_connection: typing.Optional[Connection] = None
         self._global_transaction: typing.Optional[Transaction] = None
+
+    @property
+    def backend_name(self) -> str:
+        """Canonical backend name selected by the resolution transaction."""
+
+        return self.resolution.canonical_name
+
+    @property
+    def degraded(self) -> bool:
+        """True when the selection entered explicit degradation (e.g. an
+        unknown client generation)."""
+
+        return bool(self.resolution.degraded)
 
     @property
     def _current_task(self) -> asyncio.Task:
@@ -237,6 +262,10 @@ class Database:
             self._force_rollback = initial
 
     def _get_backend(self) -> str:
+        # Legacy scheme-to-import-string lookup, retained for backwards
+        # compatibility with subclasses and external callers.  Database
+        # construction goes through databases.backends.registry, which
+        # performs normalization, driver probing and atomic validation.
         return self.SUPPORTED_BACKENDS.get(
             self.url.scheme, self.SUPPORTED_BACKENDS[self.url.dialect]
         )

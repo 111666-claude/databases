@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Added
+
+* Transactional backend URL resolution in `databases.backends.registry`: URL normalization, driver probing and backend class validation run as one all-or-nothing transaction, and driver failures raise `DriverUnavailableError` / `UnknownBackendError` carrying the locatable driver name.
+* Canonical `dialect+driver` backend names (`postgresql+asyncpg`, `mysql+aiomysql`, `sqlite+aiosqlite`) alongside the unchanged legacy scheme table (`postgresql`, `postgres`, `mysql`, `sqlite`, `postgresql+aiopg`, `mysql+asyncmy`). Unknown driver suffixes no longer fall back to the dialect default silently.
+* Explicit `backend=` argument on `Database`, accepting a registry name, a `module:Attribute` import string or a `DatabaseBackend` subclass; it overrides the URL scheme alias and never redirects to another driver.
+* Client generation negotiation via `backend_version` (keyword or query parameter) with explicit degradation for unknown generations (`Database.degraded`), and a `BackendMigration` coordinator with validate / commit / rollback for the in-process default-name cutover.
+* New unit coverage in `tests/test_backend_registry.py`.
+
 ## 0.9.0 (February 23th, 2024)
 
 ### Changed
