@@ -4,9 +4,18 @@ import typing
 import asyncpg
 from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.sql import ClauseElement
-from sqlalchemy.sql.ddl import DDLElement
 
-from databases.backends.common.records import Record, create_column_maps
+from databases.backends.common.records import (
+    Record,
+    create_column_maps,
+    materialize_record,
+    materialize_records,
+)
+from databases.backends.common.statement import (
+    NUMERIC,
+    compile_statement,
+    log_compiled_statement,
+)
 from databases.backends.dialects.psycopg import dialect as psycopg_dialect
 from databases.core import LOG_EXTRA, DatabaseURL
 from databases.interfaces import (
@@ -105,7 +114,12 @@ class PostgresConnection(ConnectionBackend):
         rows = await self._connection.fetch(query_str, *args)
         dialect = self._dialect
         column_maps = create_column_maps(result_columns)
-        return [Record(row, result_columns, dialect, column_maps) for row in rows]
+        records = [
+            Record(row, result_columns, dialect, column_maps) for row in rows
+        ]
+        # asyncpg rows are decoded lazily through Record processors; convert
+        # the full batch up front so failures are batch-level failures.
+        return materialize_records(records)
 
     async def fetch_one(self, query: ClauseElement) -> typing.Optional[RecordInterface]:
         assert self._connection is not None, "Connection is not acquired"
@@ -113,12 +127,13 @@ class PostgresConnection(ConnectionBackend):
         row = await self._connection.fetchrow(query_str, *args)
         if row is None:
             return None
-        return Record(
+        record = Record(
             row,
             result_columns,
             self._dialect,
             create_column_maps(result_columns),
         )
+        return materialize_record(record)
 
     async def fetch_val(
         self, query: ClauseElement, column: typing.Any = 0
@@ -156,40 +171,17 @@ class PostgresConnection(ConnectionBackend):
         query_str, args, result_columns = self._compile(query)
         column_maps = create_column_maps(result_columns)
         async for row in self._connection.cursor(query_str, *args):
-            yield Record(row, result_columns, self._dialect, column_maps)
+            yield materialize_record(
+                Record(row, result_columns, self._dialect, column_maps)
+            )
 
     def transaction(self) -> TransactionBackend:
         return PostgresTransaction(connection=self)
 
     def _compile(self, query: ClauseElement) -> typing.Tuple[str, list, tuple]:
-        compiled = query.compile(
-            dialect=self._dialect, compile_kwargs={"render_postcompile": True}
-        )
-
-        if not isinstance(query, DDLElement):
-            compiled_params = sorted(compiled.params.items())
-
-            mapping = {
-                key: "$" + str(i) for i, (key, _) in enumerate(compiled_params, start=1)
-            }
-            compiled_query = compiled.string % mapping
-
-            processors = compiled._bind_processors
-            args = [
-                processors[key](val) if key in processors else val
-                for key, val in compiled_params
-            ]
-            result_map = compiled._result_columns
-        else:
-            compiled_query = compiled.string
-            args = []
-            result_map = None
-
-        query_message = compiled_query.replace(" \n", " ").replace("\n", " ")
-        logger.debug(
-            "Query: %s Args: %s", query_message, repr(tuple(args)), extra=LOG_EXTRA
-        )
-        return compiled_query, args, result_map
+        statement = compile_statement(self._dialect, query, style=NUMERIC)
+        log_compiled_statement(statement, extra=LOG_EXTRA)
+        return statement.sql, statement.parameters, statement.result_columns
 
     @property
     def raw_connection(self) -> asyncpg.connection.Connection:

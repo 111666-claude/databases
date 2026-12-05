@@ -134,3 +134,35 @@ def create_column_maps(
         else:
             column_map_full[str(column[0])] = (idx, datatype)
     return column_map, column_map_int, column_map_full
+
+
+def materialize_record(record: "Record") -> "Record":
+    """
+    Force result conversion for every cell of a single record.
+
+    Record access applies the SQLAlchemy result processors lazily, so a
+    malformed temporal/boolean/value could otherwise raise only when the
+    caller reads that column - possibly after earlier rows of a batch have
+    already been processed.  Walking every positional column through the
+    normal ``Record.__getitem__`` path runs the exact same conversion the
+    caller would trigger, but at query time.
+
+    The original conversion exception is allowed to propagate unchanged so
+    that the library's existing external error types and messages stay
+    stable.
+    """
+    for index in range(len(record)):
+        record[index]
+    return record
+
+
+def materialize_records(records: typing.List["Record"]) -> typing.List["Record"]:
+    """
+    Convert every row of a complete result batch before it is returned.
+
+    If any row/cell fails conversion the exception propagates out of
+    ``fetch_all`` and the caller never receives a partially converted batch.
+    """
+    for record in records:
+        materialize_record(record)
+    return records

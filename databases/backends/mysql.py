@@ -6,11 +6,22 @@ import uuid
 import aiomysql
 from sqlalchemy.dialects.mysql import pymysql
 from sqlalchemy.engine.cursor import CursorResultMetaData
-from sqlalchemy.engine.interfaces import Dialect, ExecutionContext
+from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.sql import ClauseElement
-from sqlalchemy.sql.ddl import DDLElement
 
-from databases.backends.common.records import Record, Row, create_column_maps
+from databases.backends.common.records import (
+    Record,
+    Row,
+    create_column_maps,
+    materialize_record,
+    materialize_records,
+)
+from databases.backends.common.statement import (
+    PYFORMAT,
+    compile_statement,
+    log_compiled_statement,
+    quote_identifier,
+)
 from databases.core import LOG_EXTRA, DatabaseURL
 from databases.interfaces import (
     ConnectionBackend,
@@ -86,11 +97,6 @@ class MySQLBackend(DatabaseBackend):
         return MySQLConnection(self, self._dialect)
 
 
-class CompilationContext:
-    def __init__(self, context: ExecutionContext):
-        self.context = context
-
-
 class MySQLConnection(ConnectionBackend):
     def __init__(self, database: MySQLBackend, dialect: Dialect):
         self._database = database
@@ -127,7 +133,12 @@ class MySQLConnection(ConnectionBackend):
                 )
                 for row in rows
             ]
-            return [Record(row, result_columns, dialect, column_maps) for row in rows]
+            records = [
+                Record(row, result_columns, dialect, column_maps) for row in rows
+            ]
+            # Eagerly convert the whole batch so a row failure cannot leak
+            # partially converted results to the caller.
+            return materialize_records(records)
         finally:
             await cursor.close()
 
@@ -149,7 +160,8 @@ class MySQLConnection(ConnectionBackend):
                 metadata._keymap,
                 row,
             )
-            return Record(row, result_columns, dialect, column_maps)
+            record = Record(row, result_columns, dialect, column_maps)
+            return materialize_record(record)
         finally:
             await cursor.close()
 
@@ -193,7 +205,9 @@ class MySQLConnection(ConnectionBackend):
                     metadata._keymap,
                     row,
                 )
-                yield Record(record, result_columns, dialect, column_maps)
+                yield materialize_record(
+                    Record(record, result_columns, dialect, column_maps)
+                )
         finally:
             await cursor.close()
 
@@ -201,44 +215,14 @@ class MySQLConnection(ConnectionBackend):
         return MySQLTransaction(self)
 
     def _compile(self, query: ClauseElement) -> typing.Tuple[str, list, tuple]:
-        compiled = query.compile(
-            dialect=self._dialect, compile_kwargs={"render_postcompile": True}
+        statement = compile_statement(self._dialect, query, style=PYFORMAT)
+        log_compiled_statement(statement, extra=LOG_EXTRA)
+        return (
+            statement.sql,
+            statement.parameters,
+            statement.result_columns,
+            statement.context,
         )
-        execution_context = self._dialect.execution_ctx_cls()
-        execution_context.dialect = self._dialect
-
-        if not isinstance(query, DDLElement):
-            compiled_params = sorted(compiled.params.items())
-
-            args = compiled.construct_params()
-            for key, val in args.items():
-                if key in compiled._bind_processors:
-                    args[key] = compiled._bind_processors[key](val)
-
-            execution_context.result_column_struct = (
-                compiled._result_columns,
-                compiled._ordered_columns,
-                compiled._textual_ordered_columns,
-                compiled._ad_hoc_textual,
-                compiled._loose_column_name_matching,
-            )
-
-            mapping = {
-                key: "$" + str(i) for i, (key, _) in enumerate(compiled_params, start=1)
-            }
-            compiled_query = compiled.string % mapping
-            result_map = compiled._result_columns
-
-        else:
-            args = {}
-            result_map = None
-            compiled_query = compiled.string
-
-        query_message = compiled_query.replace(" \n", " ").replace("\n", " ")
-        logger.debug(
-            "Query: %s Args: %s", query_message, repr(tuple(args)), extra=LOG_EXTRA
-        )
-        return compiled.string, args, result_map, CompilationContext(execution_context)
 
     @property
     def raw_connection(self) -> aiomysql.connection.Connection:
@@ -251,6 +235,7 @@ class MySQLTransaction(TransactionBackend):
         self._connection = connection
         self._is_root = False
         self._savepoint_name = ""
+        self._savepoint_identifier = ""
 
     async def start(
         self, is_root: bool, extra_options: typing.Dict[typing.Any, typing.Any]
@@ -262,9 +247,12 @@ class MySQLTransaction(TransactionBackend):
         else:
             id = str(uuid.uuid4()).replace("-", "_")
             self._savepoint_name = f"STARLETTE_SAVEPOINT_{id}"
+            self._savepoint_identifier = quote_identifier(
+                self._savepoint_name, self._connection._dialect
+            )
             cursor = await self._connection._connection.cursor()
             try:
-                await cursor.execute(f"SAVEPOINT {self._savepoint_name}")
+                await cursor.execute(f"SAVEPOINT {self._savepoint_identifier}")
             finally:
                 await cursor.close()
 
@@ -275,7 +263,9 @@ class MySQLTransaction(TransactionBackend):
         else:
             cursor = await self._connection._connection.cursor()
             try:
-                await cursor.execute(f"RELEASE SAVEPOINT {self._savepoint_name}")
+                await cursor.execute(
+                    f"RELEASE SAVEPOINT {self._savepoint_identifier}"
+                )
             finally:
                 await cursor.close()
 
@@ -286,6 +276,8 @@ class MySQLTransaction(TransactionBackend):
         else:
             cursor = await self._connection._connection.cursor()
             try:
-                await cursor.execute(f"ROLLBACK TO SAVEPOINT {self._savepoint_name}")
+                await cursor.execute(
+                    f"ROLLBACK TO SAVEPOINT {self._savepoint_identifier}"
+                )
             finally:
                 await cursor.close()

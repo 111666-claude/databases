@@ -7,11 +7,22 @@ from urllib.parse import urlencode
 import aiosqlite
 from sqlalchemy.dialects.sqlite import pysqlite
 from sqlalchemy.engine.cursor import CursorResultMetaData
-from sqlalchemy.engine.interfaces import Dialect, ExecutionContext
+from sqlalchemy.engine.interfaces import Dialect
 from sqlalchemy.sql import ClauseElement
-from sqlalchemy.sql.ddl import DDLElement
 
-from databases.backends.common.records import Record, Row, create_column_maps
+from databases.backends.common.records import (
+    Record,
+    Row,
+    create_column_maps,
+    materialize_record,
+    materialize_records,
+)
+from databases.backends.common.statement import (
+    QMARK,
+    compile_statement,
+    log_compiled_statement,
+    quote_identifier,
+)
 from databases.core import LOG_EXTRA, DatabaseURL
 from databases.interfaces import ConnectionBackend, DatabaseBackend, TransactionBackend
 
@@ -69,11 +80,6 @@ class SQLitePool:
         await connection.__aexit__(None, None, None)
 
 
-class CompilationContext:
-    def __init__(self, context: ExecutionContext):
-        self.context = context
-
-
 class SQLiteConnection(ConnectionBackend):
     def __init__(self, pool: SQLitePool, dialect: Dialect):
         self._pool = pool
@@ -107,7 +113,12 @@ class SQLiteConnection(ConnectionBackend):
                 )
                 for row in rows
             ]
-            return [Record(row, result_columns, dialect, column_maps) for row in rows]
+            records = [
+                Record(row, result_columns, dialect, column_maps) for row in rows
+            ]
+            # Convert every cell before the batch leaves this method, so a
+            # row conversion failure cannot leak a partial result set.
+            return materialize_records(records)
 
     async def fetch_one(self, query: ClauseElement) -> typing.Optional[Record]:
         assert self._connection is not None, "Connection is not acquired"
@@ -126,7 +137,8 @@ class SQLiteConnection(ConnectionBackend):
                 metadata._keymap,
                 row,
             )
-            return Record(row, result_columns, dialect, column_maps)
+            record = Record(row, result_columns, dialect, column_maps)
+            return materialize_record(record)
 
     async def execute(self, query: ClauseElement) -> typing.Any:
         assert self._connection is not None, "Connection is not acquired"
@@ -159,55 +171,22 @@ class SQLiteConnection(ConnectionBackend):
                     metadata._keymap,
                     row,
                 )
-                yield Record(record, result_columns, dialect, column_maps)
+                yield materialize_record(
+                    Record(record, result_columns, dialect, column_maps)
+                )
 
     def transaction(self) -> TransactionBackend:
         return SQLiteTransaction(self)
 
     def _compile(self, query: ClauseElement) -> typing.Tuple[str, list, tuple]:
-        compiled = query.compile(
-            dialect=self._dialect, compile_kwargs={"render_postcompile": True}
+        statement = compile_statement(self._dialect, query, style=QMARK)
+        log_compiled_statement(statement, extra=LOG_EXTRA)
+        return (
+            statement.sql,
+            statement.parameters,
+            statement.result_columns,
+            statement.context,
         )
-        execution_context = self._dialect.execution_ctx_cls()
-        execution_context.dialect = self._dialect
-
-        args = []
-        result_map = None
-
-        if not isinstance(query, DDLElement):
-            compiled_params = sorted(compiled.params.items())
-
-            params = compiled.construct_params()
-            for key in compiled.positiontup:
-                raw_val = params[key]
-                if key in compiled._bind_processors:
-                    val = compiled._bind_processors[key](raw_val)
-                else:
-                    val = raw_val
-                args.append(val)
-
-            execution_context.result_column_struct = (
-                compiled._result_columns,
-                compiled._ordered_columns,
-                compiled._textual_ordered_columns,
-                compiled._ad_hoc_textual,
-                compiled._loose_column_name_matching,
-            )
-
-            mapping = {
-                key: "$" + str(i) for i, (key, _) in enumerate(compiled_params, start=1)
-            }
-            compiled_query = compiled.string % mapping
-            result_map = compiled._result_columns
-
-        else:
-            compiled_query = compiled.string
-
-        query_message = compiled_query.replace(" \n", " ").replace("\n", " ")
-        logger.debug(
-            "Query: %s Args: %s", query_message, repr(tuple(args)), extra=LOG_EXTRA
-        )
-        return compiled.string, args, result_map, CompilationContext(execution_context)
 
     @property
     def raw_connection(self) -> aiosqlite.core.Connection:
@@ -220,6 +199,7 @@ class SQLiteTransaction(TransactionBackend):
         self._connection = connection
         self._is_root = False
         self._savepoint_name = ""
+        self._savepoint_identifier = ""
 
     async def start(
         self, is_root: bool, extra_options: typing.Dict[typing.Any, typing.Any]
@@ -232,8 +212,14 @@ class SQLiteTransaction(TransactionBackend):
         else:
             id = str(uuid.uuid4()).replace("-", "_")
             self._savepoint_name = f"STARLETTE_SAVEPOINT_{id}"
+            # The savepoint name is generated internally, but it is still
+            # emitted as an identifier; quote it through the dialect so the
+            # identifier/value boundary stays explicit.
+            self._savepoint_identifier = quote_identifier(
+                self._savepoint_name, self._connection._dialect
+            )
             async with self._connection._connection.execute(
-                f"SAVEPOINT {self._savepoint_name}"
+                f"SAVEPOINT {self._savepoint_identifier}"
             ) as cursor:
                 await cursor.close()
 
@@ -244,7 +230,7 @@ class SQLiteTransaction(TransactionBackend):
                 await cursor.close()
         else:
             async with self._connection._connection.execute(
-                f"RELEASE SAVEPOINT {self._savepoint_name}"
+                f"RELEASE SAVEPOINT {self._savepoint_identifier}"
             ) as cursor:
                 await cursor.close()
 
@@ -255,6 +241,6 @@ class SQLiteTransaction(TransactionBackend):
                 await cursor.close()
         else:
             async with self._connection._connection.execute(
-                f"ROLLBACK TO SAVEPOINT {self._savepoint_name}"
+                f"ROLLBACK TO SAVEPOINT {self._savepoint_identifier}"
             ) as cursor:
                 await cursor.close()
