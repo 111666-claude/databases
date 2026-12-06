@@ -113,6 +113,101 @@ async for row in database.iterate(query=query):
 await database.disconnect()
 ```
 
+## Record streams
+
+`database.iterate()` returns a `RecordStream`: an owned, single-consumer
+asynchronous iterator. The stream owns the underlying cursor for its whole
+lifetime, so the cursor and connection are always released — when the stream is
+fully consumed, when iteration raises, when the consuming task is cancelled, or
+when you close it explicitly. This prevents a half-consumed query from leaking
+a cursor and having the next query read stale results.
+
+A stream can only be iterated once. Use it as an async context manager for
+deterministic cleanup:
+
+```python
+async with database.iterate(query) as stream:
+    async for row in stream:
+        process(row)
+```
+
+You can also call `await stream.aclose()` directly (it is idempotent and safe
+on a stream that was never started). Errors raised by the database driver are
+propagated unchanged, and the connection remains usable afterwards.
+
+### Bounding the number of rows
+
+Pass `max_rows` to cap how many records a stream will hand out. Unlike silently
+ignoring extra rows, the limit fails loudly with `RowLimitExceeded` the moment
+the result set would be truncated, so an over-large query can never be mistaken
+for a complete one:
+
+```python
+from databases import RowLimitExceeded
+
+try:
+    async for row in database.iterate(query, max_rows=1000):
+        process(row)
+except RowLimitExceeded as exc:
+    # exc.max_rows is the configured limit; the cursor is already closed.
+    ...
+```
+
+`max_rows` only raises when *more* rows exist; a result set whose size equals
+the limit completes normally, as does an empty result.
+
+## Idempotent operations
+
+For operations that must not be submitted twice (for example across client
+retries or an upgrade window), `database.idempotency` provides a database-backed
+registry addressed by a caller-supplied operation key. State is stored in a
+single table (`databases_idempotent_operations`) that is created lazily with
+`CREATE TABLE IF NOT EXISTS`, so existing requests and data keep working while
+the change is rolled out, and results survive process restarts.
+
+The simplest entry point is `run()`, which executes an async function at most
+once per key. Re-submitting the same key never re-runs the work:
+
+```python
+operation = await database.idempotency.run("order-123", create_order, order)
+
+# A repeated submission with the same key returns the stored result.
+operation = await database.idempotency.run("order-123", create_order, order)
+assert operation.succeeded
+assert operation.is_duplicate  # the work was not executed again
+result = operation.result
+```
+
+The three outcomes are distinguishable and recoverable:
+
+* **success** — a duplicate returns the finished operation with its stored
+  result and `is_duplicate=True`;
+* **in flight** — a duplicate of a key that is still `PENDING` raises
+  `IdempotentOperationPending`, so the original owner keeps the work;
+* **cancelled / failed** — an operation whose body raised (including
+  cancellation) is marked `CANCELLED`; entering the same key again re-opens it
+  for a single recovery attempt by default, or raises
+  `IdempotentOperationCancelled` when called with `retry_cancelled=False`.
+
+For finer control, use the operation as an async context manager:
+
+```python
+from databases import IdempotentOperationPending
+
+try:
+    async with database.idempotency.operation("order-123") as operation:
+        if not operation.is_duplicate:
+            result = await create_order(order)
+            await operation.commit(result)
+except IdempotentOperationPending:
+    # Another worker already owns this key.
+    ...
+```
+
+A `PENDING` operation whose worker has died can be taken over by passing
+`stale_after` (a number of seconds); the takeover only succeeds once the row has
+been silent for longer than that window.
+
 Connections are managed as a task-local state, with driver implementations
 transparently using connection pooling behind the scenes.
 

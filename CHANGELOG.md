@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Added
+
+* `Database.iterate()` / `Connection.iterate()` now return an owned
+  `RecordStream` with single iteration ownership. The cursor and connection are
+  released on completion, error, cancellation or explicit `aclose()`, and an
+  optional `max_rows` cap raises `RowLimitExceeded` instead of silently
+  truncating results. Existing `async for` usage, `fetch_all()`, single-row
+  queries and empty results remain compatible.
+* Database-backed idempotent operations via `database.idempotency`, with
+  distinguishable and recoverable success / in-flight / cancelled outcomes and
+  duplicate submissions that never re-run the work.
+
 ## 0.9.0 (February 23th, 2024)
 
 ### Changed

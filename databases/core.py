@@ -13,6 +13,10 @@ from sqlalchemy.sql import ClauseElement
 
 from databases.importer import import_from_string
 from databases.interfaces import DatabaseBackend, Record, TransactionBackend
+from databases.streams import RecordStream
+
+if typing.TYPE_CHECKING:  # pragma: no cover
+    from databases.idempotency import IdempotencyManager
 
 try:  # pragma: no cover
     import click
@@ -76,6 +80,22 @@ class Database:
         # connection, within a transaction that always rolls back.
         self._global_connection: typing.Optional[Connection] = None
         self._global_transaction: typing.Optional[Transaction] = None
+
+        self._idempotency: typing.Optional["IdempotencyManager"] = None
+
+    @property
+    def idempotency(self) -> "IdempotencyManager":
+        """
+        Lazily created registry for idempotent operations.
+
+        Imported lazily so that using the database without idempotency does
+        not pull in any extra machinery.
+        """
+        if self._idempotency is None:
+            from databases.idempotency import IdempotencyManager
+
+            self._idempotency = IdempotencyManager(self)
+        return self._idempotency
 
     @property
     def _current_task(self) -> asyncio.Task:
@@ -204,14 +224,41 @@ class Database:
         async with self.connection() as connection:
             return await connection.execute_many(query, values)
 
-    async def iterate(
+    def iterate(
+        self,
+        query: typing.Union[ClauseElement, str],
+        values: typing.Optional[dict] = None,
+        *,
+        max_rows: typing.Optional[int] = None,
+    ) -> "RecordStream":
+        """
+        Return an owned :class:`RecordStream` for consuming the query
+        results row by row.
+
+        The stream holds a connection for its whole lifetime and closes its
+        cursor (and releases the connection) when it is fully consumed,
+        closed explicitly, or interrupted by an error or cancellation.
+        ``max_rows`` optionally bounds the number of rows and raises
+        ``RowLimitExceeded`` rather than silently truncating.
+        """
+        return RecordStream(self._iterate(query, values), max_rows=max_rows)
+
+    async def _iterate(
         self,
         query: typing.Union[ClauseElement, str],
         values: typing.Optional[dict] = None,
     ) -> typing.AsyncGenerator[typing.Mapping, None]:
+        # A single generator owns the connection context for the whole
+        # stream. Keeping the acquisition here (rather than wrapping the
+        # connection's generator in a second layer) guarantees that closing
+        # the stream unwinds every resource - cursor, query lock,
+        # transaction and pooled connection - in one well-ordered pass.
         async with self.connection() as connection:
-            async for record in connection.iterate(query, values):
-                yield record
+            built_query = connection._build_query(query, values)
+            async with connection.transaction():
+                async with connection._query_lock:
+                    async for record in connection._connection.iterate(built_query):
+                        yield record
 
     def connection(self) -> "Connection":
         if self._global_connection is not None:
@@ -324,12 +371,32 @@ class Connection:
         async with self._query_lock:
             await self._connection.execute_many(queries)
 
-    async def iterate(
+    def iterate(
+        self,
+        query: typing.Union[ClauseElement, str],
+        values: typing.Optional[dict] = None,
+        *,
+        max_rows: typing.Optional[int] = None,
+    ) -> "RecordStream":
+        """
+        Return an owned :class:`RecordStream` for the query.
+
+        The underlying cursor, the query lock and the iteration transaction
+        are all released once the stream completes, fails, is cancelled or is
+        closed. ``max_rows`` fails loudly instead of truncating results.
+        """
+        return RecordStream(self._iterate(query, values), max_rows=max_rows)
+
+    async def _iterate(
         self,
         query: typing.Union[ClauseElement, str],
         values: typing.Optional[dict] = None,
     ) -> typing.AsyncGenerator[typing.Any, None]:
         built_query = self._build_query(query, values)
+        # Owns the iteration transaction and query lock for its whole
+        # lifetime. The context managers' own `finally` blocks guarantee the
+        # cursor, lock and connection are released on completion, error or
+        # cancellation (GeneratorExit from `aclose()`).
         async with self.transaction():
             async with self._query_lock:
                 async for record in self._connection.iterate(built_query):
@@ -459,8 +526,15 @@ class Transaction:
 
     async def commit(self) -> None:
         async with self._connection._transaction_lock:
-            assert self._connection._transaction_stack[-1] is self
-            self._connection._transaction_stack.pop()
+            # Idempotent: a record stream's generators can be unwound more
+            # than once during teardown (an explicit close followed by the
+            # event loop's generator finalization). A second commit/rollback
+            # must be a no-op rather than asserting on the emptied stack.
+            stack = self._connection._transaction_stack
+            if self._transaction is None or not stack or stack[-1] is not self:
+                self._transaction = None
+                return
+            stack.pop()
             assert self._transaction is not None
             await self._transaction.commit()
             await self._connection.__aexit__()
@@ -468,8 +542,12 @@ class Transaction:
 
     async def rollback(self) -> None:
         async with self._connection._transaction_lock:
-            assert self._connection._transaction_stack[-1] is self
-            self._connection._transaction_stack.pop()
+            # See the note on idempotence in `commit()`.
+            stack = self._connection._transaction_stack
+            if self._transaction is None or not stack or stack[-1] is not self:
+                self._transaction = None
+                return
+            stack.pop()
             assert self._transaction is not None
             await self._transaction.rollback()
             await self._connection.__aexit__()

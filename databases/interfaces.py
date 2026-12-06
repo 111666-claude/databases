@@ -43,6 +43,14 @@ class ConnectionBackend:
     async def iterate(
         self, query: ClauseElement
     ) -> typing.AsyncGenerator[typing.Mapping, None]:
+        """
+        Backend-level async generator over query rows.
+
+        Drivers are expected to release their cursor in a ``finally`` block.
+        The public ``Connection.iterate()`` / ``Database.iterate()`` wrap
+        this generator in an owned ``RecordStream`` which adds single
+        iteration ownership, lifecycle cleanup and row limits.
+        """
         raise NotImplementedError()  # pragma: no cover
         # mypy needs async iterators to contain a `yield`
         # https://github.com/python/mypy/issues/5385#issuecomment-407281656
